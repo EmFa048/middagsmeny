@@ -10,6 +10,99 @@ import { isNativeApp } from '@/utils/capacitorDetection';
 import { triggerLightHaptic, triggerMediumHaptic, triggerSuccessHaptic } from '@/utils/hapticsUtils';
 import { showBannerAd } from '@/utils/admobUtils';
 
+const STORAGE_KEYS = {
+  LAST_SCHOOL: 'mm_last_school',
+  SAVED_MENUS: 'mm_saved_menus',
+  PREFERENCES: 'mm_preferences',
+};
+
+const MAX_CACHED_MENU_ENTRIES = 15;
+
+interface SavedMenuEntry {
+  updatedAt: number;
+  menu: DayMenu[];
+}
+
+function getMenuCacheKey(schoolId: string, startDate: string): string {
+  return `${extractDistributorId(schoolId)}_${startDate}`;
+}
+
+function loadLastSchool(): { id: string; name: string } | null {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.LAST_SCHOOL);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    const id = extractDistributorId(parsed?.id || '');
+    if (!id) return null;
+    return { id, name: typeof parsed?.name === 'string' ? parsed.name : '' };
+  } catch (e) {
+    console.error('Failed to parse last school', e);
+    return null;
+  }
+}
+
+function saveLastSchool(id: string, name: string) {
+  const cleanId = extractDistributorId(id);
+  if (!cleanId) return;
+  try {
+    localStorage.setItem(STORAGE_KEYS.LAST_SCHOOL, JSON.stringify({ id: cleanId, name }));
+  } catch (e) {
+    console.error('Failed to save last school', e);
+  }
+}
+
+function loadSavedMenusMap(): Record<string, SavedMenuEntry> {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.SAVED_MENUS);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch (e) {
+    console.error('Failed to parse saved menus', e);
+    return {};
+  }
+}
+
+function getSavedMenuFromStorage(schoolId: string, startDate: string): DayMenu[] | null {
+  const key = getMenuCacheKey(schoolId, startDate);
+  const map = loadSavedMenusMap();
+  const entry = map[key];
+  if (!entry || !Array.isArray(entry.menu) || entry.menu.length === 0) return null;
+  return entry.menu;
+}
+
+function saveMenuToStorage(schoolId: string, startDate: string, menuToSave: DayMenu[]) {
+  const cleanId = extractDistributorId(schoolId);
+  if (!cleanId || !startDate || !menuToSave || menuToSave.length === 0) return;
+  try {
+    const map = loadSavedMenusMap();
+    const key = getMenuCacheKey(cleanId, startDate);
+    map[key] = { updatedAt: Date.now(), menu: menuToSave };
+
+    const entries = Object.entries(map)
+      .sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0))
+      .slice(0, MAX_CACHED_MENU_ENTRIES);
+
+    localStorage.setItem(STORAGE_KEYS.SAVED_MENUS, JSON.stringify(Object.fromEntries(entries)));
+  } catch (e) {
+    console.error('Failed to save menu to storage', e);
+  }
+}
+
+function clearSavedMenuFromStorage(schoolId: string, startDate: string) {
+  const cleanId = extractDistributorId(schoolId);
+  if (!cleanId || !startDate) return;
+  try {
+    const map = loadSavedMenusMap();
+    const key = getMenuCacheKey(cleanId, startDate);
+    if (key in map) {
+      delete map[key];
+      localStorage.setItem(STORAGE_KEYS.SAVED_MENUS, JSON.stringify(map));
+    }
+  } catch (e) {
+    console.error('Failed to clear saved menu from storage', e);
+  }
+}
 
 interface DinnerAppProps {
   initialMenu?: DayMenu[];
@@ -18,13 +111,16 @@ interface DinnerAppProps {
 
 export default function DinnerApp({ initialMenu, initialSchool }: DinnerAppProps) {
   const router = useRouter();
+  const defaultId = extractDistributorId(initialSchool?.distributorId || '');
+  const defaultName = initialSchool?.name || '';
 
   // Navigation State — week offset relative to current week
   const [weekOffset, setWeekOffset] = useState(0);
 
   // Initialise state with SSR data if provided
-  const [distributorId, setDistributorId] = useState(extractDistributorId(initialSchool?.distributorId || ''));
-  const [searchQuery, setSearchQuery] = useState(initialSchool?.name || '');
+  const [distributorId, setDistributorId] = useState(defaultId);
+  const [selectedSchoolName, setSelectedSchoolName] = useState(defaultName);
+  const [searchQuery, setSearchQuery] = useState(defaultName);
   const [loading, setLoading] = useState(false);
   const [menu, setMenu] = useState<DayMenu[]>(initialMenu || []);
   const [error, setError] = useState('');
@@ -58,70 +154,6 @@ export default function DinnerApp({ initialMenu, initialSchool }: DinnerAppProps
     }, 500);
   };
 
-  // Load from LocalStorage on Mount AND Check Ad Status
-  useEffect(() => {
-    const savedFavs = localStorage.getItem('mm_favorites');
-    if (savedFavs) {
-      try {
-        const parsed = JSON.parse(savedFavs);
-        const sanitized = parsed.map((f: any) => ({ ...f, url: extractDistributorId(f.url) }));
-        setFavorites(sanitized);
-      } catch (e) {
-        console.error("Failed to parse favorites", e);
-      }
-    }
-
-    const savedDishes = localStorage.getItem('mm_custom_dishes');
-    if (savedDishes) setCustomDishes(JSON.parse(savedDishes));
-
-    const savedFavDishes = localStorage.getItem('mm_favorite_dishes');
-    if (savedFavDishes) setFavoriteDishNames(JSON.parse(savedFavDishes));
-
-    const savedRecent = localStorage.getItem('mm_recent_dishes');
-    if (savedRecent) {
-      try {
-        setRecentDishes(JSON.parse(savedRecent));
-      } catch (e) {
-        console.error("Failed to parse recent dishes", e);
-      }
-    }
-
-    // Ladda native bannerannons om appen körs på iOS/Android
-    if (isNativeApp()) {
-      showBannerAd();
-    }
-  }, []);
-
-  // Save to LocalStorage
-  useEffect(() => {
-    localStorage.setItem('mm_favorites', JSON.stringify(favorites));
-  }, [favorites]);
-
-  useEffect(() => {
-    localStorage.setItem('mm_custom_dishes', JSON.stringify(customDishes));
-  }, [customDishes]);
-
-  useEffect(() => {
-    localStorage.setItem('mm_favorite_dishes', JSON.stringify(favoriteDishNames));
-  }, [favoriteDishNames]);
-
-  useEffect(() => {
-    localStorage.setItem('mm_recent_dishes', JSON.stringify(recentDishes));
-  }, [recentDishes]);
-
-  const recordRecentDishes = (dishNames: string[]) => {
-    if (!dishNames || dishNames.length === 0) return;
-    setRecentDishes(prev => {
-      const filtered = prev.filter(d => !dishNames.includes(d));
-      const updated = [...dishNames, ...filtered].slice(0, 30);
-      try {
-        localStorage.setItem('mm_recent_dishes', JSON.stringify(updated));
-      } catch (e) {}
-      return updated;
-    });
-  };
-
-
   const [preferences, setPreferences] = useState({
     vegetarian: false,
     noPork: false,
@@ -132,7 +164,7 @@ export default function DinnerApp({ initialMenu, initialSchool }: DinnerAppProps
   // Track fetching to prevent loops
   const lastFetchedKey = useRef('');
   const [initialLoadDone, setInitialLoadDone] = useState(false);
-  const currentDistributorId = useRef(extractDistributorId(initialSchool?.distributorId || ''));
+  const currentDistributorId = useRef('');
 
   // Helper to compute week start/end dates from offset
   const getWeekDates = (offset: number) => {
@@ -145,24 +177,164 @@ export default function DinnerApp({ initialMenu, initialSchool }: DinnerAppProps
     };
   };
 
-  // Load params on mount (Client Side Only)
+  // Load from LocalStorage & URL params on Mount (Client Side Only)
   useEffect(() => {
-    if (initialLoadDone) return;
+    let parsedFavorites: { name: string; url: string }[] = [];
+    const savedFavs = localStorage.getItem('mm_favorites');
+    if (savedFavs) {
+      try {
+        const parsed = JSON.parse(savedFavs);
+        parsedFavorites = parsed.map((f: any) => ({ ...f, url: extractDistributorId(f.url) }));
+        setFavorites(parsedFavorites);
+      } catch (e) {
+        console.error("Failed to parse favorites", e);
+      }
+    }
+
+    const savedDishes = localStorage.getItem('mm_custom_dishes');
+    if (savedDishes) {
+      try {
+        setCustomDishes(JSON.parse(savedDishes));
+      } catch (e) {
+        console.error("Failed to parse custom dishes", e);
+      }
+    }
+
+    const savedFavDishes = localStorage.getItem('mm_favorite_dishes');
+    if (savedFavDishes) {
+      try {
+        setFavoriteDishNames(JSON.parse(savedFavDishes));
+      } catch (e) {
+        console.error("Failed to parse favorite dishes", e);
+      }
+    }
+
+    const savedRecent = localStorage.getItem('mm_recent_dishes');
+    if (savedRecent) {
+      try {
+        setRecentDishes(JSON.parse(savedRecent));
+      } catch (e) {
+        console.error("Failed to parse recent dishes", e);
+      }
+    }
+
+    let loadedPrefs = { vegetarian: false, noPork: false, noFish: false };
+    const savedPrefs = localStorage.getItem(STORAGE_KEYS.PREFERENCES);
+    if (savedPrefs) {
+      try {
+        const parsed = JSON.parse(savedPrefs);
+        loadedPrefs = {
+          vegetarian: Boolean(parsed?.vegetarian),
+          noPork: Boolean(parsed?.noPork),
+          noFish: Boolean(parsed?.noFish),
+        };
+        setPreferences(loadedPrefs);
+      } catch (e) {
+        console.error("Failed to parse preferences", e);
+      }
+    }
+
+    // Ladda native bannerannons om appen körs på iOS/Android
+    if (isNativeApp()) {
+      showBannerAd();
+    }
 
     const params = new URLSearchParams(window.location.search);
     const schoolParam = params.get('school');
     const nameParam = params.get('name');
+    const hasUrlSuggestions = Array.from(params.keys()).some(k => k.startsWith('s_'));
+    const savedSchool = loadLastSchool();
+
+    let activeId = defaultId;
+    let activeName = defaultName;
 
     if (schoolParam) {
-      setDistributorId(extractDistributorId(schoolParam));
-      if (nameParam) {
-        setSearchQuery(nameParam);
-      }
+      activeId = extractDistributorId(schoolParam);
+      const favMatch = parsedFavorites.find(f => extractDistributorId(f.url) === activeId);
+      activeName =
+        nameParam ||
+        (savedSchool?.id === activeId ? savedSchool.name : '') ||
+        favMatch?.name ||
+        (activeId === defaultId ? defaultName : '');
+      saveLastSchool(activeId, activeName);
+    } else if (savedSchool?.id) {
+      activeId = savedSchool.id;
+      const favMatch = parsedFavorites.find(f => extractDistributorId(f.url) === activeId);
+      activeName = savedSchool.name || favMatch?.name || (activeId === defaultId ? defaultName : '');
+    } else if (defaultId) {
+      saveLastSchool(defaultId, defaultName);
+    }
+
+    setDistributorId(activeId);
+    setSelectedSchoolName(activeName);
+    setSearchQuery(activeName);
+
+    const { startDate } = getWeekDates(0);
+    const cachedMenu = getSavedMenuFromStorage(activeId, startDate);
+    const hasActiveDietaryPrefs = loadedPrefs.vegetarian || loadedPrefs.noPork || loadedPrefs.noFish;
+
+    if (!hasUrlSuggestions && cachedMenu && cachedMenu.length > 0) {
+      setMenu(cachedMenu);
+      currentDistributorId.current = activeId;
+    } else if (!hasUrlSuggestions && activeId === defaultId && initialMenu && initialMenu.length > 0 && !hasActiveDietaryPrefs) {
+      saveMenuToStorage(activeId, startDate, initialMenu);
+      currentDistributorId.current = activeId;
+      lastFetchedKey.current = `${activeId}_0`;
+    } else if (activeId !== defaultId) {
+      setMenu([]);
     }
 
     setInitialLoadDone(true);
-  }, [initialLoadDone]);
+  }, []);
 
+  // Save to LocalStorage (guarded until initial load finishes)
+  useEffect(() => {
+    if (!initialLoadDone) return;
+    localStorage.setItem('mm_favorites', JSON.stringify(favorites));
+  }, [favorites, initialLoadDone]);
+
+  useEffect(() => {
+    if (!initialLoadDone) return;
+    localStorage.setItem('mm_custom_dishes', JSON.stringify(customDishes));
+  }, [customDishes, initialLoadDone]);
+
+  useEffect(() => {
+    if (!initialLoadDone) return;
+    localStorage.setItem('mm_favorite_dishes', JSON.stringify(favoriteDishNames));
+  }, [favoriteDishNames, initialLoadDone]);
+
+  useEffect(() => {
+    if (!initialLoadDone) return;
+    localStorage.setItem('mm_recent_dishes', JSON.stringify(recentDishes));
+  }, [recentDishes, initialLoadDone]);
+
+  useEffect(() => {
+    if (!initialLoadDone) return;
+    localStorage.setItem(STORAGE_KEYS.PREFERENCES, JSON.stringify(preferences));
+  }, [preferences, initialLoadDone]);
+
+  useEffect(() => {
+    if (!initialLoadDone || !distributorId || menu.length === 0) return;
+    if (currentDistributorId.current !== distributorId) return;
+    try {
+      const menuWeekStart = format(startOfWeek(parseISO(menu[0].date), { weekStartsOn: 1 }), 'yyyy-MM-dd');
+      saveMenuToStorage(distributorId, menuWeekStart, menu);
+    } catch (e) {
+      console.error('Failed to save active menu', e);
+    }
+  }, [menu, distributorId, initialLoadDone]);
+
+  const recordRecentDishes = (dishNames: string[]) => {
+    if (!dishNames || dishNames.length === 0) return;
+    setRecentDishes(prev => {
+      const filtered = prev.filter(d => !dishNames.includes(d));
+      const updated = [...dishNames, ...filtered].slice(0, 30);
+      try {
+        localStorage.setItem('mm_recent_dishes', JSON.stringify(updated));
+      } catch (e) {}
+      return updated;
+    });
+  };
 
   // Sync state BACK to URL (Deep linking)
   useEffect(() => {
@@ -180,26 +352,38 @@ export default function DinnerApp({ initialMenu, initialSchool }: DinnerAppProps
 
     // Sync Name (to preserve characters like Ö)
     const currentNameParam = params.get('name');
-    if (searchQuery && currentNameParam !== searchQuery) {
-      params.set('name', searchQuery);
+    if (selectedSchoolName && currentNameParam !== selectedSchoolName) {
+      params.set('name', selectedSchoolName);
       needsUpdate = true;
     }
 
     // Sync Suggestions
-    menu.forEach(day => {
-      if (day.dinnerSuggestion) {
-        const key = `s_${day.date}`;
-        if (params.get(key) !== day.dinnerSuggestion.dish) {
-          params.set(key, day.dinnerSuggestion.dish);
+    if (menu.length > 0) {
+      const validSuggestionKeys = new Set(
+        menu.filter(day => day.dinnerSuggestion).map(day => `s_${day.date}`)
+      );
+      Array.from(params.keys()).forEach(key => {
+        if (key.startsWith('s_') && !validSuggestionKeys.has(key)) {
+          params.delete(key);
           needsUpdate = true;
         }
-      }
-    });
+      });
+
+      menu.forEach(day => {
+        if (day.dinnerSuggestion) {
+          const key = `s_${day.date}`;
+          if (params.get(key) !== day.dinnerSuggestion.dish) {
+            params.set(key, day.dinnerSuggestion.dish);
+            needsUpdate = true;
+          }
+        }
+      });
+    }
 
     if (needsUpdate) {
       window.history.replaceState(null, '', `?${params.toString()}`);
     }
-  }, [distributorId, menu, searchQuery]);
+  }, [distributorId, menu, selectedSchoolName, initialLoadDone]);
 
   const handleShare = async () => {
     triggerLightHaptic();
@@ -279,19 +463,23 @@ export default function DinnerApp({ initialMenu, initialSchool }: DinnerAppProps
 
   const selectSchool = (school: { id: string, name: string }) => {
     triggerLightHaptic();
-    // Clear URL suggestion params so the newly selected school gets a fresh, tailored menu
+    const cleanId = extractDistributorId(school.id);
+    // Clear URL suggestion params so the newly selected school gets its own menu
     const params = new URLSearchParams(window.location.search);
     Array.from(params.keys()).forEach(key => {
       if (key.startsWith('s_')) params.delete(key);
     });
-    window.history.replaceState(null, '', `?${params.toString()}`);
+    const nextSearch = params.toString();
+    window.history.replaceState(null, '', nextSearch ? `?${nextSearch}` : window.location.pathname);
     lastFetchedKey.current = '';
 
-    setDistributorId(extractDistributorId(school.id));
+    setDistributorId(cleanId);
+    setSelectedSchoolName(school.name);
     setSearchQuery(school.name);
     setWeekOffset(0);
     setSearchResults([]);
     setShowResults(false);
+    saveLastSchool(cleanId, school.name);
   };
 
   const toggleFavorite = () => {
@@ -301,7 +489,7 @@ export default function DinnerApp({ initialMenu, initialSchool }: DinnerAppProps
     if (exists) {
       setFavorites(favorites.filter(f => extractDistributorId(f.url) !== cleanId));
     } else {
-      const name = searchQuery && searchQuery.length > 2 ? searchQuery : 'Min Skola';
+      const name = selectedSchoolName && selectedSchoolName.length > 2 ? selectedSchoolName : 'Min Skola';
       setFavorites([...favorites, { name, url: cleanId }]);
     }
   };
@@ -405,6 +593,7 @@ export default function DinnerApp({ initialMenu, initialSchool }: DinnerAppProps
   };
 
   const fetchMenu = async (overrideOffset?: number, clearSuggestions = false) => {
+    if (!initialLoadDone) return;
     const activeId = extractDistributorId(distributorId);
     const activeOffset = overrideOffset !== undefined ? overrideOffset : weekOffset;
 
@@ -415,20 +604,35 @@ export default function DinnerApp({ initialMenu, initialSchool }: DinnerAppProps
     if (fetchKey === lastFetchedKey.current && !clearSuggestions) return;
     lastFetchedKey.current = fetchKey;
 
+    const { startDate, endDate } = getWeekDates(activeOffset);
+    const cachedMenu = !clearSuggestions ? getSavedMenuFromStorage(activeId, startDate) : null;
+    const savedSuggestionsByDate = new Map<string, NonNullable<DayMenu['dinnerSuggestion']>>();
+
     if (clearSuggestions) {
-      // Clear all suggestion params from the URL to allow a fresh shuffle
+      // Clear all suggestion params from the URL and saved menu for this week to allow a fresh shuffle
       const params = new URLSearchParams(window.location.search);
       Array.from(params.keys()).forEach(key => {
         if (key.startsWith('s_')) params.delete(key);
       });
-      window.history.replaceState(null, '', `?${params.toString()}`);
+      const nextSearch = params.toString();
+      window.history.replaceState(null, '', nextSearch ? `?${nextSearch}` : window.location.pathname);
+      clearSavedMenuFromStorage(activeId, startDate);
+    } else if (cachedMenu && cachedMenu.length > 0) {
+      cachedMenu.forEach(day => {
+        if (day.dinnerSuggestion) {
+          savedSuggestionsByDate.set(day.date, day.dinnerSuggestion);
+        }
+      });
+      setMenu(cachedMenu);
+      currentDistributorId.current = activeId;
+    } else if (currentDistributorId.current !== activeId) {
+      setMenu([]);
     }
 
     setLoading(true);
     setError('');
 
     try {
-      const { startDate, endDate } = getWeekDates(activeOffset);
       const res = await fetch(`/api/menu?distributorId=${encodeURIComponent(activeId)}&startDate=${startDate}&endDate=${endDate}`);
 
       // If a newer fetch has started, discard this stale response
@@ -442,6 +646,7 @@ export default function DinnerApp({ initialMenu, initialSchool }: DinnerAppProps
       if (!data.meals || data.meals.length === 0) {
         setMenu([]);
         currentDistributorId.current = activeId;
+        clearSavedMenuFromStorage(activeId, startDate);
         setLoading(false);
         return;
       }
@@ -463,21 +668,38 @@ export default function DinnerApp({ initialMenu, initialSchool }: DinnerAppProps
       for (const date of sortedDates) {
         const mealsForDay = grouped.get(date)!;
         const sharedDish = currentParams.get('s_' + date) || undefined;
-        const suggestion = generateMockSuggestion(
-          mealsForDay,
-          preferences,
-          customDishes,
-          favoriteDishNames,
-          usedDishes,
-          sharedDish,
-          recentDishes
-        );
+        const savedSuggestion = savedSuggestionsByDate.get(date);
+
+        let suggestion: DayMenu['dinnerSuggestion'];
+        if (sharedDish && (!savedSuggestion || savedSuggestion.dish !== sharedDish)) {
+          suggestion = generateMockSuggestion(
+            mealsForDay,
+            preferences,
+            customDishes,
+            favoriteDishNames,
+            usedDishes,
+            sharedDish,
+            recentDishes
+          );
+        } else if (savedSuggestion) {
+          suggestion = savedSuggestion;
+        } else {
+          suggestion = generateMockSuggestion(
+            mealsForDay,
+            preferences,
+            customDishes,
+            favoriteDishNames,
+            usedDishes,
+            undefined,
+            recentDishes
+          );
+          if (suggestion) {
+            newSuggestedDishes.push(suggestion.dish);
+          }
+        }
 
         if (suggestion) {
           usedDishes.push(suggestion.dish);
-          if (!sharedDish) {
-            newSuggestedDishes.push(suggestion.dish);
-          }
         }
 
         processedMenu.push({
@@ -491,19 +713,25 @@ export default function DinnerApp({ initialMenu, initialSchool }: DinnerAppProps
         recordRecentDishes(newSuggestedDishes);
       }
 
-      setMenu(processedMenu);
       currentDistributorId.current = activeId;
+      saveMenuToStorage(activeId, startDate, processedMenu);
+      setMenu(processedMenu);
     } catch (err: any) {
-      setError(err.message);
+      if (cachedMenu && cachedMenu.length > 0) {
+        console.warn('Could not refresh menu from server, keeping cached menu:', err);
+      } else {
+        setError(err.message);
+      }
     } finally {
       setLoading(false);
     }
   };
 
-  // Trigger fetch when distributorId or weekOffset changes
+  // Trigger fetch when distributorId, weekOffset, or initialLoadDone changes
   useEffect(() => {
+    if (!initialLoadDone) return;
     fetchMenu();
-  }, [distributorId, weekOffset]);
+  }, [distributorId, weekOffset, initialLoadDone]);
 
 
   return (
@@ -776,9 +1004,9 @@ export default function DinnerApp({ initialMenu, initialSchool }: DinnerAppProps
 
         {/* current school title */}
         {
-          menu.length > 0 && searchQuery && (
+          menu.length > 0 && selectedSchoolName && (
             <div className="text-center space-y-1">
-              <h2 className="text-xl font-bold text-slate-800 dark:text-white">{searchQuery}</h2>
+              <h2 className="text-xl font-bold text-slate-800 dark:text-white">{selectedSchoolName}</h2>
               <p className="text-xs text-slate-400 dark:text-slate-500 uppercase tracking-widest font-bold">Aktuell matsedel</p>
             </div>
           )
